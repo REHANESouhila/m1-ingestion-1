@@ -1,112 +1,237 @@
-﻿# TP1 - Staging et ingestion
+﻿# TP1 : staging et ingestion de l'API Vélib' Métropole
 
-Nom : Souhila REHANE
-API : Velib' Metropole
-URL : https://velib-metropole-opendata.smovengo.cloud/opendata/Velib_Metropole/station_status.json
-Liste : data.stations
-Identifiant d'un objet : station_id
+> Projet d'ingestion de données développé avec **Python** et **Oracle** : récupération de l'état des stations Vélib' via une API ouverte, puis stockage brut, dédoublonné et historisé dans une table de staging.
 
-## Commandes
-Appliquer le squelette : script sql/001_init_staging.sql execute depuis la connexion staging
-Lancer le script : python ingest_velib.py
+---
 
-## Frontieres
-| Connexion | Requete | Resultat |
+## Description
+
+Ce TP met en place la première brique d'un pipeline de données : appeler une API, stocker les réponses **telles quelles** dans une table de staging, sans perte ni doublon, et pouvoir relancer le script à tout moment sans corrompre les données (**idempotence**).
+
+---
+
+## Auteure
+
+- **Nom** : REHANE Souhila
+- **Cours** : M1, ingestion de données
+
+---
+
+## Fonctionnalités
+
+- **Appel de l'API** : récupération de l'état de toutes les stations Vélib'
+- **Stockage brut** : chaque station est conservée au format JSON, telle que renvoyée par l'API
+- **Déduplication** : un contenu identique n'est jamais inséré deux fois
+- **Historisation** : si l'état d'une station change, une nouvelle ligne est ajoutée
+- **Traçabilité** : chaque exécution a un identifiant (`run_id`) et chaque ligne une date d'arrivée
+
+---
+
+## Source
+
+| Élément | Valeur |
+|---|---|
+| **API** | Vélib' Métropole (open data) |
+| **URL** | https://velib-metropole-opendata.smovengo.cloud/opendata/Velib_Metropole/station_status.json |
+| **Liste des objets** | `data.stations` |
+| **Identifiant d'un objet** | `station_id` |
+| **Authentification** | Aucune clé, aucun secret dans le dépôt |
+
+---
+
+## Base de données
+
+Une seule table de staging, `velib_raw`, créée par `sql/001_init_staging.sql`.
+
+| Colonne | Type | Rôle |
 |---|---|---|
-| oracle-free-staging | SELECT count(*) FROM velib_raw; | COUNT(*)
-----------
-	 0 |
-| oracle-free-admin | SELECT count(*) FROM staging.velib_raw; | COUNT(*)
-----------
-	 0 |
-| oracle-free-integration | SELECT count(*) FROM staging.velib_raw; | SELECT count(*) FROM staging.velib_raw
-                             *
-ERROR at line 1:
-ORA-00942: table or view "STAGING"."VELIB_RAW" does not exist
-Help: https://docs.oracle.com/error-help/db/ora-00942/ |
+| `id` | `NUMBER` (identité) | Identifiant technique de la ligne |
+| `source` | `VARCHAR2(100)` | Nom de l'API |
+| `endpoint` | `VARCHAR2(500)` | URL appelée, sans clé ni secret |
+| `external_id` | `VARCHAR2(200)` | Identifiant de la station dans l'API |
+| `ingested_at` | `TIMESTAMP WITH TIME ZONE` | Date d'arrivée chez nous, remplie par la base |
+| `run_id` | `VARCHAR2(100)` | Identifiant de l'exécution du script |
+| `payload` | `JSON` | Objet tel que renvoyé par l'API |
+| `payload_hash` | `VARCHAR2(64)` | SHA-256 du payload, pour détecter les doublons |
 
-## Trois lancements
-1. run 20261206T170613-1a88e408 : 1525 inserees, 0 doublons
-2. run 20261206T170616-307dcad7 : 0 inserees, 1525 doublons
-3. run 20261206T170622-4c8b7982 : 67 inserees, 1458 doublons
+- **Clé primaire** : `id`
+- **Contrainte d'unicité** : `uq_velib_raw UNIQUE (source, external_id, payload_hash)`
+- **Contraintes** : `NOT NULL` sur toutes les colonnes
 
-Remarque : si les lancements 2 et 3 affichent quelques insertions, c'est que Velib' a mis a jour le nombre de velos de certaines stations entre-temps. Le payload change donc son hash et la ligne est une nouvelle version, ce qui est voulu en staging.
+---
 
+## Déduplication et historisation
 
-## GROUP BY run_id
+Le hash SHA-256 du `payload` est calculé avant l'insertion. La contrainte d'unicité `(source, external_id, payload_hash)` fait le reste :
+
+- **même station, même contenu** : la ligne est ignorée (compteur « doublons »)
+- **même station, contenu modifié** : une nouvelle ligne est insérée (historique de l'état de la station)
+
+Relancer le script ne crée donc jamais de doublon : il n'ajoute que ce qui a changé. L'insertion se termine par un **commit unique** en fin de `store()`, ce qui évite un état à moitié écrit en cas d'incident.
+
+---
+
+## Configuration
+
+Aucun mot de passe n'est écrit dans le code. Les accès viennent de variables d'environnement, ou d'un fichier `.env` **non versionné** (déclaré dans `.gitignore`).
+
+| Variable | Exemple |
+|---|---|
+| `DB_USER` | `staging` |
+| `DB_PASSWORD` | *(votre mot de passe)* |
+| `DB_DSN` | `localhost:1521/FREEPDB1` |
+
+---
+
+## Lancer le projet
+
+1. Installer les dépendances :
+
+```bash
+pip install -r requirements.txt
 ```
 
-RUN_ID													 LIGNES DEBUT
----------------------------------------------------------------------------------------------------- ---------- ---------------------------------------------------------------------------
-20261206T170613-1a88e408										   1525 06-DEC-26 05.06.14.543059 PM +00:00
-20261206T170622-4c8b7982										     67 06-DEC-26 05.06.22.579035 PM +00:00
+2. Appliquer le squelette : exécuter `sql/001_init_staging.sql` depuis la connexion `staging`.
 
+3. Lancer l'ingestion :
 
+```bash
+python ingest_velib.py
 ```
 
-## Extraction d'un champ JSON
+---
+
+## Résultats
+
+### 1. Frontières entre schémas
+
+La table appartient au schéma `staging`. Le même comptage, lancé depuis trois connexions, avant la première ingestion :
+
+| Connexion | Requête | Résultat |
+|---|---|---|
+| `oracle-free-staging` | `SELECT count(*) FROM velib_raw;` | 0 |
+| `oracle-free-admin` | `SELECT count(*) FROM staging.velib_raw;` | 0 |
+| `oracle-free-integration` | `SELECT count(*) FROM staging.velib_raw;` | `ORA-00942 : table or view "STAGING"."VELIB_RAW" does not exist` |
+
+**Interprétation.** Le propriétaire (`staging`) et l'administrateur voient la table. La connexion `integration` n'a aucun droit dessus : Oracle répond comme si la table n'existait pas, ce qui masque même son existence. C'est la frontière voulue entre les schémas.
+
+### 2. Trois lancements successifs
+
+| Lancement | `run_id` | Insérées | Doublons |
+|---:|---|---:|---:|
+| 1 | `20261206T170613-1a88e408` | 1 525 | 0 |
+| 2 | `20261206T170616-307dcad7` | 0 | 1 525 |
+| 3 | `20261206T170622-4c8b7982` | 67 | 1 458 |
+
+**Interprétation.** Le premier lancement remplit la table. Le deuxième, quelques secondes plus tard, ne trouve que des doublons. Au troisième, Vélib' a mis à jour le nombre de vélos de certaines stations : le payload change, donc son hash aussi, et la ligne est une **nouvelle version**, ce qui est voulu en staging.
+
+### 3. Lignes par exécution (`GROUP BY run_id`)
+
+| `run_id` | Lignes | Début |
+|---|---:|---|
+| `20261206T170613-1a88e408` | 1 525 | 06-DEC-26 17:06:14 |
+| `20261206T170622-4c8b7982` | 67 | 06-DEC-26 17:06:22 |
+
+Le deuxième lancement (0 insertion) n'apparaît pas : il n'a écrit aucune ligne.
+
+### 4. Extraction d'un champ JSON
+
+Lecture du nombre de vélos directement dans la colonne `payload` (10 premières lignes) :
+
+| `external_id` | Vélos | `ingested_at` |
+|---|---:|---|
+| 213688169 | 3 | 06-DEC-26 17:06:14.543059 |
+| 19179944124 | 12 | 06-DEC-26 17:06:14.553625 |
+| 18795078746 | 5 | 06-DEC-26 17:06:14.557237 |
+| 36255 | 0 | 06-DEC-26 17:06:14.558393 |
+| 251039991 | 8 | 06-DEC-26 17:06:14.559411 |
+| 85002689 | 22 | 06-DEC-26 17:06:14.560183 |
+| 2515829865 | 6 | 06-DEC-26 17:06:14.560913 |
+| 516709288 | 2 | 06-DEC-26 17:06:14.561635 |
+| 37874517 | 18 | 06-DEC-26 17:06:14.562097 |
+| 210565680 | 12 | 06-DEC-26 17:06:14.562701 |
+
+### 5. Contrôle de complétude
+
+1 525 + 67 = **1 592 lignes**, et aucun `external_id` vide :
+
+| Total | Avec identifiant |
+|---:|---:|
+| 1 592 | 1 592 |
+
+---
+
+## Panne volontaire (partie 3.2)
+
+Erreur obtenue en remplaçant l'URL par une fausse adresse :
+
 ```
-
-EXTERNAL_ID	| VELOS    | INGESTED_AT
---------------- | -------- | ---------------------------------------------------------------------------
-213688169	| 3	   | 06-DEC-26 05.06.14.543059 PM +00:00
-19179944124	| 12	   | 06-DEC-26 05.06.14.553625 PM +00:00
-18795078746	| 5	   | 06-DEC-26 05.06.14.557237 PM +00:00
-36255		| 0	   | 06-DEC-26 05.06.14.558393 PM +00:00
-251039991	| 8	   | 06-DEC-26 05.06.14.559411 PM +00:00
-85002689	| 22	   | 06-DEC-26 05.06.14.560183 PM +00:00
-2515829865	| 6	   | 06-DEC-26 05.06.14.560913 PM +00:00
-516709288	| 2	   | 06-DEC-26 05.06.14.561635 PM +00:00
-37874517	| 18	   | 06-DEC-26 05.06.14.562097 PM +00:00
-210565680	| 12	   | 06-DEC-26 05.06.14.562701 PM +00:00
-
-10 rows selected.
-
-
-```
-
-## Controle (1525 + 67 = 1592 lignes, aucun external_id vide)
-```
-
-     TOTAL    AVEC_ID
----------- ----------
-      1592	 1592
-
-
-```
-
-
-## Panne (partie 3.2)
-Erreur obtenue avec une fausse URL :
-```
-Au caractère Ligne:1 : 6
- 
-  File "C:\Users\souhi\Documents\m1-ingestion-1\tp1-rehane\ingest_velib.py", line 45, in <module>
+  File "tp1-rehane\ingest_velib.py", line 45, in <module>
     inserees, doublons = store(fetch(), run_id)
                                ^^^^^^^
-  File "C:\Users\souhi\Documents\m1-ingestion-1\tp1-rehane\ingest_velib.py", line 15, in fetch
+  File "tp1-rehane\ingest_velib.py", line 15, in fetch
     resp.raise_for_status()
-  File "C:\Users\souhi\Documents\m1-ingestion-1\tp1-rehane\.venv\Lib\site-packages\requests\models.py", line 1167, in 
-raise_for_status
-    raise HTTPError(http_error_msg, response=self)
-requests.exceptions.HTTPError: 403 Client Error: Forbidden for url: 
+requests.exceptions.HTTPError: 403 Client Error: Forbidden for url:
 https://velib-metropole-opendata.smovengo.cloud/faux.json
-
 ```
 
-1. Le script a-t-il plante ? Oui. raise_for_status() leve une exception dans fetch(), avant toute connexion a la base.
-2. Que contient la base pour ce run_id ? Rien : fetch() echoue avant store(), aucune ligne n'est inseree.
-3. Que ferais-je demain matin ? Lire l'erreur, verifier l'URL, le reseau et la disponibilite de l'API, puis relancer. La relance est sans risque grace a la contrainte UNIQUE et au commit unique en fin de store().
+| Question | Réponse |
+|---|---|
+| Le script a-t-il planté ? | Oui. `raise_for_status()` lève une exception dans `fetch()`, avant toute connexion à la base. |
+| Que contient la base pour ce `run_id` ? | Rien : `fetch()` échoue avant `store()`, aucune ligne n'est insérée. |
+| Que ferais-je demain matin ? | Lire l'erreur, vérifier l'URL, le réseau et la disponibilité de l'API, puis relancer. La relance est sans risque grâce à la contrainte `UNIQUE` et au commit unique en fin de `store()`. |
 
-Relance avec la bonne URL : run 20261206T170837-e618149f : 288 inserees, 1237 doublons
+**Relance avec la bonne URL** : `run 20261206T170837-e618149f : 288 inserées, 1237 doublons`
 
-Nombre de lignes ensuite :
+| Après la relance | Lignes |
+|---|---:|
+| `SELECT COUNT(*) FROM velib_raw` | **1 880** |
+
+Vérification : 1 525 + 67 + 288 = 1 880.
+
+---
+
+## Sécurité
+
+- Aucun mot de passe en clair : variables d'environnement ou `.env`
+- `.env` et `env.ps1` sont ignorés par Git
+- Le mot de passe en dur de `ingest_meteo.py` a été retiré et remplacé par les mêmes variables
+
+---
+
+## Technologies utilisées
+
+| Outil | Usage |
+|---|---|
+| **Python 3.12** | Script d'ingestion |
+| **requests** | Appel de l'API |
+| **oracledb** | Connexion et insertion dans Oracle |
+| **python-dotenv** | Lecture du fichier `.env` |
+| **Oracle (FREEPDB1)** | Base de données de staging |
+| **Git / GitHub** | Versionnement, branche `tp-1` et pull request |
+
+---
+
+## Limites
+
+- L'ancien mot de passe de `ingest_meteo.py` reste visible dans l'historique Git (compte local de TP)
+- Le script n'est pas planifié : il se lance à la main
+- Le payload est stocké brut, sans transformation : l'exploitation viendra dans une couche suivante
+
+---
+
+## Structure du dépôt
+
 ```
-
-  COUNT(*)
-----------
-      1880
-
-
+m1-ingestion-1/
+├── ingest_meteo.py          # ingestion météo (TP précédent)
+├── requirements.txt
+├── sql/
+│   ├── 000_create_schemas.sql
+│   └── 001_init_staging.sql
+└── tp1-rehane/
+    ├── README.md
+    ├── ingest_velib.py
+    └── sql/
+        └── 001_init_staging.sql
 ```
-
