@@ -1,11 +1,12 @@
-﻿import hashlib, json, uuid
+﻿import os
+import hashlib, json, uuid
 from datetime import datetime, timezone
 import oracledb, requests
 
 SOURCE = "open-meteo"
 URL = "https://api.open-meteo.com/v1/forecast"
 PARAMS = {"latitude": 48.85, "longitude": 2.35, "current": "temperature_2m,wind_speed_10m"}
-DB = dict(user="staging", password="staging", dsn="localhost:1521/FREEPDB1")
+DB = dict(user=os.environ["DB_USER"], password=os.environ["DB_PASSWORD"], dsn=os.environ["DB_DSN"])
 
 def fetch():
     resp = requests.get(URL, params=PARAMS, timeout=10)
