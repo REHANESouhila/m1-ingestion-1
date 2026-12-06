@@ -96,7 +96,7 @@ pip install -r requirements.txt
 3. Lancer l'ingestion :
 
 ```bash
-python ingest_velib.py
+python tp1-rehane/ingest_velib.py
 ```
 
 ---
